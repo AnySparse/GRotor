@@ -94,7 +94,8 @@ private:
     int cgxsize, cgysize;
 
     int *pinNum = nullptr, *pinNumOffset = nullptr, *pins = nullptr;
-    int *routes = nullptr, *routesOffset = nullptr, *routesOffsetCPU = nullptr, *pinNumCPU = nullptr;
+    int *routes = nullptr, *pinNumCPU = nullptr;
+    size_t *routesOffset = nullptr, *routesOffsetCPU = nullptr;
     int *allpins;
     int *points = nullptr, *gbpoints = nullptr;
     int *gbpinRoutes = nullptr, *gbpin2netId = nullptr, *plPinId2gbPinId = nullptr;

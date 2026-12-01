@@ -26,10 +26,11 @@ public:
                     int *wires,
                     int *vias,
                     int *routes,
+                    const size_t *routesOffset,
                     int N,
                     int SCALE,
                     int DIRECTION,
-                    int routesOffset,
+                    int batchSize,
                     int netId);
 
     const static int MAX_TOT_PIN_NUM = 1000000, MAX_NUM_NET = 100;

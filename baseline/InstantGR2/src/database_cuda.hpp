@@ -33,7 +33,10 @@ struct RoutingDagTimer {
     std::chrono::steady_clock::time_point start;
 
     static void synchronize() {
-        auto status = cudaDeviceSynchronize();
+        // Synchronization alone can succeed when a kernel failed to launch.
+        auto status = cudaGetLastError();
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        status = cudaDeviceSynchronize();
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
 

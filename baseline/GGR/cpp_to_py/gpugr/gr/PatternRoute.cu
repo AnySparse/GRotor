@@ -47,12 +47,13 @@ __global__ void cudaLshapePR(int *map,
                              int *wires,
                              int *vias,
                              int *routes,
+                             const size_t *routesOffset,
                              int LAYER,
                              int N,
                              int DIRECTION) {
     // printf("%d offset %d\n", threadIdx.x, points[threadIdx.x]);
     points += points[blockIdx.x];
-    routes += points[0];
+    routes += routesOffset[points[0]];
     routes[0] = 1;
     int node_cnt = points[1];
     points += 2;
@@ -251,12 +252,13 @@ __global__ void cudaPatternRoute(int *map,
                                  int *wires,
                                  int *vias,
                                  int *routes,
+                                 const size_t *routesOffset,
                                  int LAYER,
                                  int N,
                                  int DIRECTION) {
     // printf("%d offset %d\n", threadIdx.x, points[threadIdx.x]);
     points += points[blockIdx.x];
-    routes += points[0];
+    routes += routesOffset[points[0]];
     routes[0] = 1;
     int node_cnt = points[1];
     points += 2;
@@ -600,6 +602,7 @@ __global__ void cudaPatternRouteParallel(int *map,
                                          int *wires,
                                          int *vias,
                                          int *routes,
+                                         const size_t *routesOffset,
                                          int *gbpoints,
                                          int *gbpinRoutes,
                                          int LAYER,
@@ -608,7 +611,7 @@ __global__ void cudaPatternRouteParallel(int *map,
     // printf("%d offset %d\n", threadIdx.x, points[threadIdx.x]);
     gbpoints += gbpoints[blockIdx.x];
     points += points[blockIdx.x];
-    routes += points[0];
+    routes += routesOffset[points[0]];
     if (threadIdx.x == 0) routes[0] = 1;
     __syncthreads();
     int node_cnt = points[1];
@@ -1178,6 +1181,7 @@ double patternRoute(int *points,
                   int *wires,
                   int *vias,
                   int *routes,
+                  const size_t *routesOffset,
                   int *gbpoints,
                   int *gbpinRoutes,
                   int X,
@@ -1211,7 +1215,7 @@ double patternRoute(int *points,
     cudaPatternRouteParallel<<<batchSize, 32>>>(
         map, points, wireCostSum, viaCost, prev,
         prev + 10ULL * static_cast<size_t>(LAYER) * N * N,
-        wires, vias, routes, gbpoints, gbpinRoutes, LAYER, N, DIRECTION);
+        wires, vias, routes, routesOffset, gbpoints, gbpinRoutes, LAYER, N, DIRECTION);
 
     // cudaPatternRoute<<<batchSize, LAYER>>> (map, points, wireCostSum, viaCost, prev, wires, vias, routes, LAYER, N,
     // DIRECTION);

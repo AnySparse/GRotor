@@ -19,17 +19,38 @@ void async_cuda_init() {
     init_thread.detach();
 }
 
+static void check_phase2_setup(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess) {
+        fprintf(stderr, "InstantGR2 phase-two setup (%s): %s\n", operation, cudaGetErrorString(status));
+        // The phase-one output worker may still be reading global routing data.
+        // A fatal CUDA error must not run global destructors beneath that worker.
+        std::_Exit(EXIT_FAILURE);
+    }
+}
+
 void route() {
     build_cuda_database();
     const bool bounded_host_memory = INSTANTGR2_HOST_MEMORY_SAVING && nets.size() > 16000000;
     printf("HOST_MEMORY_POLICY saving=%d bounded_preparation=%d\n",
            INSTANTGR2_HOST_MEMORY_SAVING, int(bounded_host_memory));
+
+    auto check_shared_memory = [](cudaError_t status, const char* kernel, size_t bytes) {
+        if (status != cudaSuccess) {
+            fprintf(stderr, "%s requires %zu bytes of dynamic shared memory: %s\n",
+                    kernel, bytes, cudaGetErrorString(status));
+            exit(EXIT_FAILURE);
+        }
+    };
+    const size_t prefix_bytes = sizeof(double) * XY;
+    const size_t demand_bytes = sizeof(int) * XY;
+    check_shared_memory(cudaFuncSetAttribute(graph::compute_presum,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize, prefix_bytes), "compute_presum", prefix_bytes);
+    check_shared_memory(cudaFuncSetAttribute(graph::compute_presum_general,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize, demand_bytes), "compute_presum_general", demand_bytes);
     for(int i = 0; i < db::nets.size(); i++)
         if(db::nets[i].pins.size() == 1) nets2output.push(i);
     thread output_thread1(graph::output_nets);
     
-    cudaFuncSetAttribute(graph::compute_presum, cudaFuncAttributeMaxDynamicSharedMemorySize, 120 * 1024);
-    cudaFuncSetAttribute(graph::compute_presum_general, cudaFuncAttributeMaxDynamicSharedMemorySize, 60 * 1024);
     vector<int> nets2route_all;
     nets2route_all.resize(nets.size());
     for(int i = 0; i < nets.size(); i++) nets2route_all[i] = i;
@@ -58,17 +79,15 @@ void route() {
         ripup_flag_cpu[net_id] = 1;
     }
     PIN_NUM_PHASE2 = accu_pin;
-    cudaMallocManaged(&routes_phase2, (ROUTE_PER_PIN_PHASE2 * PIN_NUM_PHASE2 + 1) * sizeof(int));
-    cudaMalloc(&ripup_flag, (1 + NET_NUM) * sizeof(int));
-    cudaMemcpy(ripup_flag, ripup_flag_cpu.data(), (1 + NET_NUM) * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(pin_acc_num_phase2, pin_cnt_sum_phase2_cpu.data(), (1 + NET_NUM) * sizeof(int), cudaMemcpyHostToDevice);
-    {
-        cudaDeviceSynchronize();
-        auto t = cudaGetLastError();
-        if (t != cudaSuccess) {
-            exit(EXIT_FAILURE);
-        }
-    }
+    check_phase2_setup(cudaMallocManaged(&routes_phase2, (ROUTE_PER_PIN_PHASE2 * PIN_NUM_PHASE2 + 1) * sizeof(int)),
+                       "allocate routes");
+    // build_cuda_database already allocated ripup_flag for every net.
+    check_phase2_setup(cudaMemcpy(ripup_flag, ripup_flag_cpu.data(), (1 + NET_NUM) * sizeof(int), cudaMemcpyHostToDevice),
+                       "upload ripup flags");
+    check_phase2_setup(cudaMemcpy(pin_acc_num_phase2, pin_cnt_sum_phase2_cpu.data(), (1 + NET_NUM) * sizeof(int), cudaMemcpyHostToDevice),
+                       "upload pin offsets");
+    check_phase2_setup(cudaGetLastError(), "kernel launch");
+    check_phase2_setup(cudaDeviceSynchronize(), "synchronize");
     if (bounded_host_memory) {
         const double barrier_start = elapsed_time();
         // Output reads the saved routes, while the detour builder only needs

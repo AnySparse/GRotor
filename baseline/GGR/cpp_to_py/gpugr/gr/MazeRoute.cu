@@ -609,6 +609,7 @@ __global__ void routeFG(int64_t *costSum,
                         int *wires,
                         int *vias,
                         int *routes,
+                        const size_t *routesOffset,
                         int LAYER,
                         int SCALE,
                         int X,
@@ -831,7 +832,7 @@ __global__ void routeFG(int64_t *costSum,
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        routes += pins[-1];
+        routes += routesOffset[pins[-1]];
         int p = mark[1];
         while (dist[p] > 0) {
             int pp = prev[p];
@@ -901,7 +902,7 @@ void GPUMazeRouter::run(int DIRECTION, int iterleft) {
     }
 }
 
-void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, int *dist, int *fgprev, int *wireCost, int *viaCost, int *wires, int *vias, int *routes, int N, int SCALE, int DIRECTION, int batchSize, int netId) {  
+void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, int *dist, int *fgprev, int *wireCost, int *viaCost, int *wires, int *vias, int *routes, const size_t *routesOffset, int N, int SCALE, int DIRECTION, int batchSize, int netId) {
     DDEBUG = netId;
     /*printf("Pin Number: %d\n", pins[1]);
     printf("Coarse-Grained:\n");
@@ -970,7 +971,7 @@ void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
                             sweepud[iter * MAX_TURN_NUM + turn] = flow[i * LOG + d].kernel(blockUD, (X + 1) / 2, 4 * X * sizeof(int), sweepUD, costL, costR, map + i * LAYER * X * Y, prev + i * LAYER * X * Y, 1 + (DIRECTION == 0), X, Y).succeed(minall[iter * MAX_TURN_NUM + turn]);
                         }        
                         path[iter] = flow[i * LOG + d].kernel(1, 1, 0, Path, map + i * LAYER * X * Y, pins + i * MAX_PIN_SIZE_PER_NET + 1, routedPin + i * MAX_PIN_NUM, prev + i * LAYER * X * Y, mark + i * MAX_PIN_NUM * 10, LAYER, X, Y, N, DIRECTION, SCALE).name("path" + std::to_string(d)).succeed(sweeplr[(iter + 1) * MAX_TURN_NUM - 1]).succeed(sweepud[(iter + 1) * MAX_TURN_NUM - 1]);
-                        fgroute[iter] = flow[i * LOG + d].kernel(1, SCALE * SCALE, 4 * LAYER * SCALE * SCALE * sizeof(int), routeFG, costSum, pins + i * MAX_PIN_SIZE_PER_NET + 1, mark + i * MAX_PIN_NUM * 10, dist + i * LAYER * N * N, fgprev + i * LAYER * N * N, wireCost, viaCost, wires, vias, routes, LAYER, SCALE, X, Y, N, DIRECTION).name("fgroute" + std::to_string(d)).succeed(path[iter]);
+                        fgroute[iter] = flow[i * LOG + d].kernel(1, SCALE * SCALE, 4 * LAYER * SCALE * SCALE * sizeof(int), routeFG, costSum, pins + i * MAX_PIN_SIZE_PER_NET + 1, mark + i * MAX_PIN_NUM * 10, dist + i * LAYER * N * N, fgprev + i * LAYER * N * N, wireCost, viaCost, wires, vias, routes, routesOffset, LAYER, SCALE, X, Y, N, DIRECTION).name("fgroute" + std::to_string(d)).succeed(path[iter]);
                     }
                     flow[i * LOG + d].instantiate();
                 }
@@ -1050,7 +1051,7 @@ void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
                 }
                 Path<<<1, 1>>> (map, pins + 1, routedPin, prev, mark, LAYER, X, Y, N, DIRECTION, SCALE);
                 CHECK_MAZE_LAUNCH("Maze Path");
-                routeFG<<<1, SCALE * SCALE, 4 * LAYER * SCALE * SCALE * sizeof(int)>>> (costSum, pins + 1, mark, dist, fgprev, wireCost, viaCost, wires, vias, routes, LAYER, SCALE, X, Y, N, DIRECTION);
+                routeFG<<<1, SCALE * SCALE, 4 * LAYER * SCALE * SCALE * sizeof(int)>>> (costSum, pins + 1, mark, dist, fgprev, wireCost, viaCost, wires, vias, routes, routesOffset, LAYER, SCALE, X, Y, N, DIRECTION);
                 CHECK_MAZE_LAUNCH("Maze routeFG");
             }
             time_cnt += clock() - t;

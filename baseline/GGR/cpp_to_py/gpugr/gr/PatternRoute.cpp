@@ -11,7 +11,7 @@ namespace gr {
 
 using namespace Flute;
 
-void prepareSingeNet(gr::GrNet &grNet, int routesOffset, int X, int Y, int N, int LAYER, int DIRECTION) {
+void prepareSingeNet(gr::GrNet &grNet, int netId, int X, int Y, int N, int LAYER, int DIRECTION) {
     const std::vector<std::vector<int>> &pins = grNet.getPins();
     std::vector<int> &points = grNet.points;
     points.clear();
@@ -118,7 +118,7 @@ void prepareSingeNet(gr::GrNet &grNet, int routesOffset, int X, int Y, int N, in
             exit(-1);
         }
     }
-    points.emplace_back(routesOffset);
+    points.emplace_back(netId);
     points.emplace_back(node_cnt);
     int len = 0;
     // for each point in points
@@ -180,7 +180,6 @@ void prepareGrNets(std::vector<gr::GrNet> &grNets,
                    std::vector<int> &batchSizes,
                    std::vector<std::vector<int>> &points_cpu_vec,
                    std::vector<std::tuple<int, int, int>> &batchId2vec_info,
-                   int *routesOffsetCPU,
                    int X,
                    int Y,
                    int N,
@@ -196,7 +195,7 @@ void prepareGrNets(std::vector<gr::GrNet> &grNets,
     auto thread_func = [&](int threadIdx) {
         for (int i = threadIdx; i < totalBs; i += numThreads) {
             int netId = netsToRoute[i];
-            prepareSingeNet(grNets[netId], routesOffsetCPU[netId], X, Y, N, LAYER, DIRECTION);
+            prepareSingeNet(grNets[netId], netId, X, Y, N, LAYER, DIRECTION);
         }
     };
     std::thread threads[numThreads];
@@ -258,7 +257,7 @@ void prepareGrNets(std::vector<gr::GrNet> &grNets,
 int prepare(double &count,
             gr::GrNet &grNet,
             int *points,
-            int routesOffset,
+            int netId,
             int *gbpoints,
             int &gbPinOffset,
             int X,
@@ -446,7 +445,7 @@ int prepare(double &count,
         }
     }
     std::vector<int> vis(node_cnt, 0);
-    points[0] = routesOffset;
+    points[0] = netId;
     points[1] = node_cnt;
     int len = 0;
     points += 2;

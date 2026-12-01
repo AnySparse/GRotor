@@ -405,7 +405,7 @@ __global__ void markOverflowVias(const float *capacity, int *wires, int *vias, f
     isOverflow[idx] = (inCellUsedArea(idx, wires, fixed, N) > capacity[idx] || inCellUsedArea(upper_idx, wires, fixed, N) > capacity[upper_idx]);
 }
 
-__global__ void markOverflowNets(int *isOverflowVia, int *isOverflowWire, int *isOverflowNet, int *routes, int *routesOffset, int NET_NUM) {
+__global__ void markOverflowNets(int *isOverflowVia, int *isOverflowWire, int *isOverflowNet, int *routes, const size_t *routesOffset, int NET_NUM) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= NET_NUM) return;
     routes += routesOffset[idx];
@@ -430,7 +430,7 @@ __global__ void markOverflowNets(int *isOverflowVia, int *isOverflowWire, int *i
     }
 }
 
-__global__ void commit(int *routes, int *routesOffset, int *wires, int *vias, int NET_NUM) {
+__global__ void commit(int *routes, const size_t *routesOffset, int *wires, int *vias, int NET_NUM) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= NET_NUM) return;
     routes += routesOffset[idx];
@@ -441,7 +441,7 @@ __global__ void commit(int *routes, int *routesOffset, int *wires, int *vias, in
         atomicAdd(vias + routes[i], 1);
 }
 
-__global__ void ripupOverflowNets(int *isOverflowNet, int *routes, int *routesOffset, int *wires, int *vias, int NET_NUM) {
+__global__ void ripupOverflowNets(int *isOverflowNet, int *routes, const size_t *routesOffset, int *wires, int *vias, int NET_NUM) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if(idx >= NET_NUM || isOverflowNet[idx] == 0) return;
     routes += routesOffset[idx];
@@ -884,14 +884,14 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
                 int netId = netsToRoute[startpos + i];
                 points[i] = offset;
                 gbpoints[i] = gbPinOffset;
-                offset += prepare(prepare_detailed_time, nets[netId], points + offset, routesOffsetCPU[netId], gbpoints + gbPinOffset, gbPinOffset, X, Y, N, LAYER, DIRECTION);
+                offset += prepare(prepare_detailed_time, nets[netId], points + offset, netId, gbpoints + gbPinOffset, gbPinOffset, X, Y, N, LAYER, DIRECTION);
             }
             if(offset > 20000000 || gbPinOffset > 10000000)
                 logger.error("ERROR offset %d %d", offset, gbPinOffset);
             timer2 += prepare_detailed_time;
             prpreparetime += prepareTimer.elapsed();
             //cudaMemcpy(cuda_points, points, offset * sizeof(int), cudaMemcpyHostToDevice);
-            prtime += patternRoute(points, batchSize, costSum, viaCost, dist, prev, wires, vias, routes, gbpoints, gbpinRoutes, X, Y, N, LAYER, DIRECTION);
+            prtime += patternRoute(points, batchSize, costSum, viaCost, dist, prev, wires, vias, routes, routesOffset, gbpoints, gbpinRoutes, X, Y, N, LAYER, DIRECTION);
         } else {
             calculateCellResource<<<BLOCK_NUMBER(LAYER * N * N), BLOCK_SIZE>>> (cell_resource, wires, fixed, vias, capacity, N, LAYER, LAYER * N * N);
             calculateCoarseCost<<<LAYER * cgxsize, cgysize>>> (cell_resource, gpuMR.cost, wires, fixed, vias, capacity, N, cgxsize, cgysize, X, Y, LAYER, DIRECTION, COARSENING_SCALE);    
@@ -901,7 +901,7 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
             for(int i = 0; i < batchSize; i++) {
                 int netId = netsToRoute[startpos + i], cur = 0, *pins = allpins + i * MAX_PIN_SIZE_PER_NET;
                 auto& vec = nets[netId].getPins();
-                pins[cur++] = routesOffsetCPU[netId];
+                pins[cur++] = netId;
                 pins[cur++] = vec.size();
                 sumofpins += vec.size();
                 if(vec.size() <= 10) pin10++;
@@ -922,7 +922,7 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
             initMap<<<BLOCK_NUMBER(batchSize * LAYER * N * N), BLOCK_SIZE>>> (dist, prev, N * N * LAYER, batchSize * N * N * LAYER);
             setStartCells<<<batchSize, 1>>> (dist, allpins, MAX_PIN_SIZE_PER_NET, N * N * LAYER);
             double t = clock();
-            gpuMR.getResults(costtime, costSum, allpins, dist, prev, cost, viaCost, wires, vias, routes, N, COARSENING_SCALE, DIRECTION, batchSize, netsToRoute[startpos]);
+            gpuMR.getResults(costtime, costSum, allpins, dist, prev, cost, viaCost, wires, vias, routes, routesOffset, N, COARSENING_SCALE, DIRECTION, batchSize, netsToRoute[startpos]);
             cudaDeviceSynchronize();
             mrtime += (clock() - t) * 1.0 / CLOCKS_PER_SEC;
         }
@@ -960,18 +960,28 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
 void GPURouter::setFromNets(std::vector<GrNet> &nets, int numPlPin_) {
     NET_NUM = nets.size();
     pinNumCPU = new int[NET_NUM];
-    routesOffsetCPU = new int[NET_NUM + 1];
+    routesOffsetCPU = new size_t[NET_NUM + 1];
     routesOffsetCPU[0] = 0;
     for(int i = 0; i < NET_NUM; i++) {
-        pinNumCPU[i] = nets[i].getPins().size();
-        routesOffsetCPU[i + 1] = pinNumCPU[i] * MAX_ROUTE_LEN_PER_PIN + routesOffsetCPU[i];
+        const size_t pins = nets[i].getPins().size();
+        pinNumCPU[i] = pins;
+        routesOffsetCPU[i + 1] = pins * MAX_ROUTE_LEN_PER_PIN + routesOffsetCPU[i];
     }
     cudaMallocManaged(&isOverflowNet, NET_NUM * sizeof(int));
-    cudaMalloc(&routes, routesOffsetCPU[NET_NUM] * sizeof(int));
-    cudaMemset(routes, 0, routesOffsetCPU[NET_NUM] * sizeof(int));
-    logger.info("total routes: %d", routesOffsetCPU[NET_NUM]);
-    cudaMalloc(&routesOffset, (NET_NUM + 1) * sizeof(int));
-    cudaMemcpy(routesOffset, routesOffsetCPU, sizeof(int) * (NET_NUM + 1), cudaMemcpyHostToDevice);
+    const size_t routeBytes = routesOffsetCPU[NET_NUM] * sizeof(*routes);
+    auto checkRouteStorage = [](cudaError_t status, const char* operation, size_t bytes) {
+        if (status != cudaSuccess) {
+            logger.error("GGR %s (%zu bytes): %s", operation, bytes, cudaGetErrorString(status));
+            exit(EXIT_FAILURE);
+        }
+    };
+    checkRouteStorage(cudaMalloc(&routes, routeBytes), "allocate routes", routeBytes);
+    checkRouteStorage(cudaMemset(routes, 0, routeBytes), "initialize routes", routeBytes);
+    logger.info("total routes: %zu", routesOffsetCPU[NET_NUM]);
+    const size_t offsetBytes = (size_t(NET_NUM) + 1) * sizeof(*routesOffset);
+    checkRouteStorage(cudaMalloc(&routesOffset, offsetBytes), "allocate route offsets", offsetBytes);
+    checkRouteStorage(cudaMemcpy(routesOffset, routesOffsetCPU, offsetBytes, cudaMemcpyHostToDevice),
+                      "upload route offsets", offsetBytes);
 
     for (int netId = nets.size() - 1; netId >= 0; netId--) {
         auto& lastGrNet = nets[netId];
@@ -1015,7 +1025,7 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
         std::vector<int> wires, vias;
         int *routesSub = routesCPU + routesOffsetCPU[netId];
         mx = std::max(mx, routesSub[0] / pinNumCPU[netId]);
-        if(routesSub[0] > routesOffsetCPU[netId + 1] - routesOffsetCPU[netId]) {
+        if(routesSub[0] > 0 && static_cast<size_t>(routesSub[0]) > routesOffsetCPU[netId + 1] - routesOffsetCPU[netId]) {
             num_net_use_too_many_route++;
             // std::cerr << "ERROR: too many routesSub! Please set MAX_ROUTE_LEN_PER_PIN larger than " << routesSub[0] / pinNumCPU[netId] << std::endl;
         }

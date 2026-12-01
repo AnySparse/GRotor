@@ -55,6 +55,87 @@ inline std::vector<std::vector<int>> generate_bbox_batches(
     }
     return batches;
 }
+// The last row holds the original node positions (including pin layers).
+// Replacing center--far by near--far on the same ray preserves connectivity
+// and the union of wire segments, and strictly decreases total edge length.
+inline bool shorten_overlapping_branch(std::vector<std::vector<int>>& tree, int center,
+                                       int cells, int y_size) {
+    const auto& positions = tree.back();
+    const int a = positions[center] % cells;
+    auto& edges = tree[center];
+    for (auto far = edges.begin(); far != edges.end(); ++far) {
+        const int c = positions[*far] % cells;
+        for (int near : edges) {
+            const int b = positions[near] % cells;
+            if (b <= std::min(a, c) || b >= std::max(a, c)) continue;
+            const bool same_x = a / y_size == b / y_size && b / y_size == c / y_size;
+            const bool same_y = a % y_size == b % y_size && b % y_size == c % y_size;
+            if (!same_x && !same_y) continue;
+            auto& reverse = tree[*far];
+            std::replace(reverse.begin(), reverse.end(), center, near);
+            tree[near].push_back(*far);
+            edges.erase(far);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void normalize_overlapping_branches(std::vector<std::vector<int>>& tree,
+                                           int x_size, int y_size, int net_id) {
+    const auto end = tree.end() - 1;
+    for (;;) {
+        auto high = std::find_if(tree.begin(), end, [](const auto& edges) { return edges.size() > 4; });
+        if (high == end) return;
+        if (!shorten_overlapping_branch(tree, high - tree.begin(), x_size * y_size, y_size))
+            throw std::runtime_error("GGR Z-shape cannot resolve non-overlapping branches in subnet " +
+                                     std::to_string(net_id));
+    }
+}
+
+inline bool encode_tree(const std::vector<std::vector<int>>& graph, int x_size, int y_size,
+                        int routing_layers, std::vector<int>& records) {
+    const int node_count = static_cast<int>(graph.size()) - 1;
+    int root = 0;
+    for (int i = 0; i < node_count; ++i) {
+        if (graph[i].size() == 1) { root = i; break; }
+    }
+    std::vector<int> order;
+    std::vector<int> parent(node_count, -1);
+    order.reserve(node_count);
+    std::vector<int> stack{root};
+    while (!stack.empty()) {
+        int node = stack.back();
+        stack.pop_back();
+        order.push_back(node);
+        for (auto it = graph[node].rbegin(); it != graph[node].rend(); ++it) {
+            if (*it == parent[node]) continue;
+            parent[*it] = node;
+            stack.push_back(*it);
+        }
+    }
+    std::vector<int> preorder_index(node_count, -1);
+    for (int i = 0; i < node_count; ++i) preorder_index[order[i]] = i;
+    records.assign(static_cast<size_t>(node_count) * 6, -1);
+    for (int oi = 0; oi < node_count; ++oi) {
+        int node = order[oi];
+        int encoded_pos = graph.back()[node];
+        int layer = encoded_pos / (x_size * y_size);
+        int pos2d = encoded_pos % (x_size * y_size);
+        records[oi * 6] = (pos2d / y_size) * std::max(x_size, y_size) + pos2d % y_size;
+        if (layer < routing_layers) {
+            records[oi * 6 + 1] = layer + 1;
+            records[oi * 6 + 2] = layer + 1;
+        }
+        int child_slot = 3;
+        for (int next : graph[node]) {
+            if (parent[next] != node) continue;
+            if (child_slot >= 6) return false;
+            records[oi * 6 + child_slot++] = preorder_index[next] * 6;
+        }
+    }
+    return true;
+}
 struct EncodedBatch { std::vector<int> net_ids, points, gbpoints; };
 inline EncodedBatch encode_batch(const std::vector<int>& batch,
                                  const std::vector<cudb::net>& nets,
@@ -76,43 +157,12 @@ inline EncodedBatch encode_batch(const std::vector<int>& batch,
         encoded.gbpoints[bi] = gb_base;
         encoded.points.push_back(route_offsets[batch[bi]]);
         encoded.points.push_back(node_count);
-        int root = 0;
-        for (int i = 0; i < node_count; ++i) {
-            if (graph[i].size() == 1) { root = i; break; }
-        }
-        std::vector<int> order;
-        std::vector<int> parent(node_count, -1);
-        order.reserve(node_count);
-        std::vector<int> stack{root};
-        while (!stack.empty()) {
-            int node = stack.back();
-            stack.pop_back();
-            order.push_back(node);
-            for (auto it = graph[node].rbegin(); it != graph[node].rend(); ++it) {
-                if (*it == parent[node]) continue;
-                parent[*it] = node;
-                stack.push_back(*it);
-            }
-        }
-        std::vector<int> preorder_index(node_count, -1);
-        for (int i = 0; i < node_count; ++i) preorder_index[order[i]] = i;
-        std::vector<int> records(static_cast<size_t>(node_count) * 6, -1);
-        for (int oi = 0; oi < node_count; ++oi) {
-            int node = order[oi];
-            int encoded_pos = graph.back()[node];
-            int layer = encoded_pos / (x_size * y_size);
-            int pos2d = encoded_pos % (x_size * y_size);
-            records[oi * 6] = (pos2d / y_size) * std::max(x_size, y_size) + pos2d % y_size;
-            if (layer < routing_layers) {
-                records[oi * 6 + 1] = layer + 1;
-                records[oi * 6 + 2] = layer + 1;
-            }
-            int child_slot = 3;
-            for (int next : graph[node]) {
-                if (parent[next] != node) continue;
-                if (child_slot >= 6) throw std::runtime_error("GGR Z-shape node has more than three children");
-                records[oi * 6 + child_slot++] = preorder_index[next] * 6;
-            }
+        std::vector<int> records;
+        if (!encode_tree(graph, x_size, y_size, routing_layers, records)) {
+            auto repaired = graph;
+            normalize_overlapping_branches(repaired, x_size, y_size, batch[bi]);
+            if (!encode_tree(repaired, x_size, y_size, routing_layers, records))
+                throw std::runtime_error("GGR Z-shape encoding failed for subnet " + std::to_string(batch[bi]));
         }
         encoded.points.insert(encoded.points.end(), records.begin(), records.end());
         encoded.gbpoints.insert(encoded.gbpoints.end(), node_count, -1);
